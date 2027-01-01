@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feelings no facts</title>
+<style>
+:root{--bg:#231942;--card:#33265c;--ink:#fff;--soft:#c9bfe8;--hot:#ff6b8b;--sun:#ffd166}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+main{max-width:460px;margin:0 auto;padding:16px;text-align:center}
+h1{margin:4px 0;font-size:26px;color:var(--sun)}
+h2{margin:8px 0;font-size:20px}
+p{margin:8px 0;color:var(--soft)}
+.card{background:var(--card);border-radius:16px;padding:14px;margin:12px 0}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:11px 18px;margin:4px;cursor:pointer;background:#4a3a7d;color:var(--ink)}
+button.on,button.main{background:var(--hot)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible{outline:3px solid var(--sun)}
+.rate button{min-width:52px;font-size:20px}
+.big{font-size:64px;font-weight:800;color:var(--sun);font-variant-numeric:tabular-nums}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#2b1f50;border-radius:10px;padding:6px 10px;margin:6px 0}
+.who{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0}
+iframe{border:0;background:transparent}
+.cols{display:flex;flex-direction:column}
+.col{min-width:0}
+@media (min-width:700px){
+  main{max-width:920px}
+  .cols{flex-direction:row;align-items:flex-start;gap:16px}
+  .col{flex:1}
+}
+body.mini .cols{display:block}
+.avatar{width:32px;height:32px;border-radius:50%}
+.name{width:150px;height:24px}
+body.mini main{padding:6px}
+body.mini .extra,body.mini h1{display:none}
+body.mini .big{font-size:36px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Feelings no facts</h1>
+  <div id="screen"><p>Connecting…</p></div>
+</main>
+<script>
+(() => {
+'use strict';
+const ORIGIN = 'https://www.free4talk.com';
+const APP = 'fnf1';
+const TIMERS = [10, 20, 30, 45];
+const ROUNDS = [1, 3, 5];
+const RATE_SECS = 20, RESULT_SECS = 7;
+
+let me = null, people = [], ready = false, mini = false;
+let S = null;            // shared game state, written only by the host
+let deadline = 0;        // local clock time when the current phase ends
+let votes = {};          // host only: voter id -> stars
+let myVote = null;       // {turn, stars}
+let settings = { secs: 20, rounds: 3 };
+let shown = '', lastBeep = 0, audio = null;
+
+const $screen = document.getElementById('screen');
+const ids = () => people.map(p => p.id);
+const here = id => ids().includes(id);
+const isHost = () => !!S && !!me && S.hostId === me.id;
+const toParent = msg => window.parent.postMessage(msg, ORIGIN);
+const send = (to, data) => {
+  const list = to.filter(id => id !== me.id);
+  if (list.length) toParent({ cmd: 'MESSAGE', protocol: 'TCP', to: list.join('|'), data: { app: APP, ...data } });
+};
+
+/* ---------- host logic ---------- */
+function newState() {
+  return { v: 0, hostId: me.id, phase: 'lobby', secs: settings.secs, rounds: settings.rounds,
+           round: 1, turn: 0, queue: [], speaker: null, scores: {}, voted: [], result: null };
+}
+function publish(to) {
+  S.left = Math.max(0, deadline - Date.now());
+  send(to || ids(), { type: 'STATE', state: S });
+}
+function commit() { S.v++; publish(); render(); }
+function enter(phase, secs) {
+  S.phase = phase;
+  deadline = secs ? Date.now() + secs * 1000 : 0;
+}
+function startGame() {
+  if (people.length < 2) return;
+  Object.assign(S, { secs: settings.secs, rounds: settings.rounds, round: 1, queue: ids(), scores: {}, speaker: null });
+  ids().forEach(id => S.scores[id] = 0);
+  nextTurn();
+}
+function nextTurn() {
+  votes = {}; S.voted = []; S.result = null;
+  if (people.length < 2) return finish();
+  S.queue = S.queue.filter(here);
+  if (!S.queue.length) {
+    if (S.round >= S.rounds) return finish();
+    S.round++; S.queue = ids();
+  }
+  S.speaker = S.queue.shift();
+  S.turn++;
+  enter('ready');
+  commit();
+}
+function finish() { S.speaker = null; enter('final'); commit(); }
+function startRating() { enter('rate', RATE_SECS); commit(); }
+function showResult() {
+  const stars = Object.values(votes);
+  const points = stars.length ? Math.round(10 * stars.reduce((a, b) => a + b, 0) / stars.length) / 10 : 0;
+  S.scores[S.speaker] = Math.round(10 * ((S.scores[S.speaker] || 0) + points)) / 10;
+  S.result = { points, count: stars.length };
+  enter('result', RESULT_SECS);
+  commit();
+}
+function allVoted() {
+  return ids().filter(id => id !== S.speaker).every(id => id in votes);
+}
+// An action from any player (including the host) is checked here.
+function act(from, a) {
+  if (!isHost() || !here(from) || a.turn !== S.turn) return;
+  if (a.type === 'GO' && S.phase === 'ready' && from === S.speaker) { enter('speak', S.secs); commit(); }
+  else if (a.type === 'DONE' && S.phase === 'speak' && from === S.speaker) startRating();
+  else if (a.type === 'VOTE' && S.phase === 'rate' && from !== S.speaker &&
+           Number.isInteger(a.stars) && a.stars >= 1 && a.stars <= 5) {
+    votes[from] = a.stars;
+    S.voted = Object.keys(votes);
+    if (allVoted()) showResult(); else commit();
+  }
+}
+function action(type, extra) {
+  const a = { type, turn: S.turn, ...extra };
+  if (isHost()) act(me.id, a); else send([S.hostId], a);
+}
+
+/* ---------- joining, leaving, host handover ---------- */
+let claimTimer = 0;
+function checkHost() {
+  if (!ready) return;
+  if (S && here(S.hostId)) { clearTimeout(claimTimer); claimTimer = 0; }
+  else if (!claimTimer) {
+    send(ids(), { type: 'HELLO' });
+    // Wait for an existing host to answer before taking over.
+    const wait = !S && me.role === 'OWNER' ? 1200 : S ? 800 : 3000;
+    claimTimer = setTimeout(() => {
+      claimTimer = 0;
+      if (S && here(S.hostId)) return;
+      const successor = ids().slice().sort()[0];
+      if (!S && (me.role === 'OWNER' || successor === me.id)) { S = newState(); commit(); }
+      else if (S && successor === me.id) {
+        S.hostId = me.id; votes = {}; S.voted = [];
+        // Votes lived with the old host, so rating starts again.
+        if (S.phase === 'rate') startRating(); else commit();
+        checkHost(); // skips the turn if the speaker was the one who left
+      } else checkHost();
+    }, wait);
+  }
+  if (isHost()) {
+    let changed = false;
+    if (S.phase !== 'lobby' && S.phase !== 'final') {
+      ids().forEach(id => {
+        if (!(id in S.scores)) { S.scores[id] = 0; S.queue.push(id); changed = true; }
+      });
+      if (people.length < 2) return finish();
+      if (!here(S.speaker) && S.phase !== 'result') return nextTurn();
+      if (S.phase === 'rate' && allVoted()) return showResult();
+    }
+    if (changed) commit(); else publish();
+    render();
+  }
+}
+
+function onMessage(from, d) {
+  if (!d || d.app !== APP || !ready) return;
+  if (d.type === 'HELLO') { if (isHost()) publish([from]); }
+  else if (d.type === 'STATE') {
+    const n = d.state;
+    if (!n || n.hostId !== from) return;
+    const sameHost = S && S.hostId === from;
+    if (S && !sameHost && here(S.hostId)) return;
+    if (sameHost && n.v < S.v) return;
+    const fresh = !sameHost || n.v > S.v;
+    S = n;
+    if (fresh) deadline = n.left ? Date.now() + n.left : 0;
+    clearTimeout(claimTimer); claimTimer = 0;
+    render();
+  } else act(from, d);
+}
+
+/* ---------- screen ---------- */
+function el(tag, props, ...kids) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids.filter(k => k !== null && k !== false));
+  return node;
+}
+function profile(type, id) {
+  const q = new URLSearchParams({ type, id });
+  if (type === 'name') { q.set('color', '#ffffff'); q.set('fontSize', '15px'); q.set('fontWeight', 'bold'); q.set('whiteSpace', 'nowrap'); q.set('textOverflow', 'ellipsis'); q.set('overflow', 'hidden'); }
+  const f = el('iframe', { className: type, title: 'Player ' + type });
+  f.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  f.src = ORIGIN + '/external-app-client.html?' + q;
+  return f;
+}
+const who = id => el('div', { className: 'who' }, profile('avatar', id), profile('name', id));
+const button = (label, onclick, cls) => el('button', { textContent: label, onclick, className: cls || '' });
+const text = (tag, t, cls) => el(tag, { textContent: t, className: cls || '' });
+
+function scoreboard(title) {
+  const rows = Object.entries(S.scores).sort((a, b) => b[1] - a[1]);
+  return el('div', { className: 'card extra' }, text('h2', title),
+    ...rows.map(([id, pts]) => el('div', { className: 'row' },
+      text('b', '#' + (1 + rows.filter(r => r[1] > pts).length)), who(id), text('b', pts.toFixed(1)))));
+}
+function picker(label, options, key, unit) {
+  return el('div', {}, text('p', label), ...options.map(o =>
+    button(o + unit, () => { settings[key] = o; S[key] = o; commit(); }, S[key] === o ? 'on' : '')));
+}
+
+function render() {
+  document.body.classList.toggle('mini', mini);
+  if (!S || !me) return;
+  const voted = myVote && myVote.turn === S.turn ? myVote.stars : 0;
+  // Rebuild only when something visible changes, so name badges don't flicker.
+  const key = JSON.stringify([S.hostId, S.phase, S.turn, S.secs, S.rounds, S.speaker, S.scores, S.voted, ids(), voted]);
+  if (key !== shown) {
+    shown = key;
+    const mine = S.speaker === me.id;
+    const out = [];
+    if (S.phase === 'lobby') {
+      out.push(text('p', 'Say something you FEEL is true. No facts allowed! Everyone else rates it from 1 to 5.', 'extra'));
+      out.push(el('div', { className: 'card' }, text('h2', 'Players: ' + people.length),
+        ...people.map(p => el('div', { className: 'row extra' }, who(p.id), text('span', p.id === S.hostId ? 'Host' : '')))));
+      if (isHost()) {
+        const go = button(people.length < 2 ? 'Waiting for another player…' : 'Start game', startGame, 'main');
+        go.disabled = people.length < 2;
+        out.push(el('div', { className: 'card' }, picker('Time to speak', TIMERS, 'secs', 's'), picker('Rounds', ROUNDS, 'rounds', '')), go);
+      } else out.push(text('p', `${S.secs} seconds per turn, ${S.rounds} round(s). Waiting for the host to start.`));
+    } else if (S.phase === 'final') {
+      out.push(scoreboard('Final scores'));
+      out.push(isHost() ? button('Play again', () => { enter('lobby'); S.scores = {}; commit(); }, 'main')
+                        : text('p', 'Waiting for the host to start a new game.'));
+    } else {
+      out.push(text('p', `Round ${S.round} of ${S.rounds}`));
+      const card = el('div', { className: 'card' }, who(S.speaker));
+      if (S.phase === 'ready') {
+        card.append(text('h2', mine ? 'Your turn!' : 'is up next'));
+        if (mine) card.append(text('p', 'Press Go, then say your “feeling” out loud.'), button('Go!', () => action('GO'), 'main'));
+      } else if (S.phase === 'speak') {
+        card.append(text('h2', mine ? 'Say it now!' : 'Listen…'), el('div', { className: 'big', id: 'clock' }));
+        if (mine) card.append(button('I’m done', () => action('DONE'), 'main'));
+      } else if (S.phase === 'rate') {
+        card.append(text('h2', mine ? 'Others are rating you…' : 'Rate that feeling!'));
+        if (!mine) card.append(el('div', { className: 'rate' }, ...[1, 2, 3, 4, 5].map(n =>
+          button(String(n), () => { myVote = { turn: S.turn, stars: n }; action('VOTE', { stars: n }); render(); }, voted === n ? 'on' : ''))));
+        card.append(text('p', `${S.voted.length} of ${people.filter(p => p.id !== S.speaker).length} voted`), el('div', { id: 'clock' }));
+      } else {
+        card.append(el('div', { className: 'big', textContent: '★ ' + S.result.points.toFixed(1) }),
+          text('p', S.result.count ? `Average of ${S.result.count} vote(s)` : 'Nobody voted'));
+        if (isHost()) card.append(button('Next', nextTurn));
+      }
+      out.push(card);
+      if (isHost() && (S.phase === 'ready' || S.phase === 'speak')) out.push(button('Skip player', nextTurn));
+      if (isHost()) out.push(button('End game', finish));
+      out.push(scoreboard('Scores'));
+    }
+    // Two columns on wide screens, one on tall screens.
+    const split = S.phase === 'lobby' ? 2 : S.phase === 'final' ? 0 : out.length - 1;
+    $screen.replaceChildren(...(split ? [el('div', { className: 'cols' },
+      el('div', { className: 'col' }, ...out.slice(0, split)),
+      el('div', { className: 'col' }, ...out.slice(split)))] : out));
+  }
+  updateClock();
+}
+function updateClock() {
+  const c = document.getElementById('clock');
+  if (c) c.textContent = Math.ceil(Math.max(0, deadline - Date.now()) / 1000) + (S.phase === 'rate' ? ' s left' : '');
+}
+
+/* ---------- sound: silent while minimized ---------- */
+function beep(freq) {
+  if (mini || !audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = freq; g.gain.value = 0.08;
+  o.connect(g).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.12);
+}
+addEventListener('pointerdown', () => {
+  try { audio = audio || new AudioContext(); audio.resume(); } catch (e) {}
+});
+
+setInterval(() => {
+  if (!S) return;
+  updateClock();
+  const left = Math.ceil((deadline - Date.now()) / 1000);
+  if (S.phase === 'speak' && left <= 3 && left > 0 && left !== lastBeep) { lastBeep = left; beep(660); }
+  if (isHost() && deadline && Date.now() >= deadline) {
+    if (S.phase === 'speak') startRating();
+    else if (S.phase === 'rate') showResult();
+    else if (S.phase === 'result') nextTurn();
+  }
+}, 200);
+// Regular re-send so anyone who missed an update catches up.
+setInterval(() => { if (isHost()) publish(); }, 3000);
+
+addEventListener('message', e => {
+  if (e.source !== window.parent || e.origin !== ORIGIN) return;
+  const m = e.data;
+  if (!m || typeof m !== 'object') return;
+  if (m.cmd === 'ME') me = m.data;
+  else if (m.cmd === 'PARTICIPANT_LIST') { people = m.data || []; checkHost(); if (ready) render(); }
+  else if (m.cmd === 'DISPLAY_MODE') { mini = m.data === 'MINIMIZED'; document.body.classList.toggle('mini', mini); }
+  else if (m.cmd === 'READY') { ready = true; checkHost(); }
+  else if (m.cmd === 'MESSAGE') onMessage(m.from, m.data);
+});
+
+if (window.parent === window) $screen.replaceChildren(text('p', 'Open this game inside a Free4Talk room to play.'));
+else toParent({ cmd: 'READY' });
+})();
+</script>
+</body>
+</html>
